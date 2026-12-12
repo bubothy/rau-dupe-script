@@ -24,7 +24,10 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/bubothy/rau-dupe-scri
 
 ## How to use it
 
-1. Run the loader. Right Shift shows or hides the menu.
+1. Run the loader. Tap the small round **RAU** button to show or hide the menu.
+   It can be dragged, and it stays 44 by 44. Right Shift does the same on a
+   keyboard. Only the panel itself takes a tap: everywhere else a tap reaches
+   the game again.
 2. **Hook** tab: press **Scan and hook**. The script finds the remotes under
    `Nameroll.Remotes` first, then scans the rest of the client as a fallback.
    Press **GetInventory** to read the real item count.
@@ -36,6 +39,11 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/bubothy/rau-dupe-scri
 5. **Dupe** tab: turn one test on, then press its **Run** button. Read the
    verdict line.
 6. **Dump** tab: press **Build dump**, then **Copy**. Send that text back.
+
+The Hook tab has a **Tap-through check** toggle. It prints one line: the screen
+size, the `Active`, `Modal` and `Interactable` values of the root and of the
+panel, and the count of full-screen elements that can take a tap. That count
+must be 0.
 
 ## The tests
 
@@ -82,7 +90,8 @@ Tested with a headless Luau run that stubs `game`, the real remote names, the
 hooks and `setclipboard`: remote resolve, argument parsing, the deep count and
 reply analysis, all six tests in both pass and fail modes, the stop on a
 `GetInventory` failure, the Args send buttons, the verdict line, the dump
-builder, and the menu build. 75 core checks and 29 menu checks pass.
+builder, the tap-through audit and the round button, and the menu build. 79 core
+checks and 52 menu checks pass.
 
 Not tested in the real game: the server's real answers, the real item shape, and
-how the menu looks on a phone.
+how the menu looks on a phone. The tap fix itself is untested on a real phone.
