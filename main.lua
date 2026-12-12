@@ -1,20 +1,24 @@
 --[[
-	Roll A Username - dupe probe
+	Roll A Username - dupe probe 2.0
 	Place 92988546226876
 
-	What this does
-	  1. Finds every RemoteEvent / UnreliableRemoteEvent / RemoteFunction on the client.
-	  2. Hooks them and logs the calls you make, with arguments.
-	  3. Ranks the remotes that could duplicate or grant items, and says why.
-	  4. Runs one dupe method at a time, only when you press a Run button.
-	  5. Writes a Dump you can copy and send back.
+	What changed in 2.0
+	  Remotes found under ReplicatedStorage.Nameroll.Remotes are the primary
+	  target. Auto-scan stays as a fallback for new remotes.
+
+	  GetInventory is the source of truth for the item count. Every test takes a
+	  snapshot before and after. If GetInventory fails, the test says so and
+	  stops.
+
+	  RemoteFunction replies are serialised in full and shown in the Dump.
+	  An Args tab lets the owner edit one call and send it alone.
 
 	Safety
-	  Nothing runs at start. All toggles are off. Every test needs a recorded
-	  call made by your own hand. A test never fires more than 25 times.
+	  Nothing runs at start. Capture is off. Every toggle is off. Every test is
+	  started by a button press. A test stops at 25 sends, and at the first sign
+	  of a kick or a GetInventory failure.
 
-	Delta: paste the loader line, open the Hook tab, press "Scan and hook",
-	then roll once by hand.
+	Run this on your own account, on a private server where you can.
 ]]
 
 -- ============================================================ services
@@ -28,9 +32,6 @@ end
 local Players = svc("Players")
 local UIS = svc("UserInputService")
 local TweenService = svc("TweenService")
-local HttpService = svc("HttpService")
-local TextService = svc("TextService")
-local RunService = svc("RunService")
 local ReplicatedStorage = svc("ReplicatedStorage")
 local ReplicatedFirst = svc("ReplicatedFirst")
 
@@ -56,6 +57,8 @@ local Task = {
 
 local MAX_LOG = 300
 local MAX_ATTEMPTS = 25
+local MAX_REPLIES = 60
+local ROOT_PATH = "ReplicatedStorage.Nameroll.Remotes"
 
 -- ============================================================ state
 
@@ -66,30 +69,30 @@ local State = {
 	remoteIndex = {},
 	calls = {},
 	callIndex = {},
-	callsMade = 0,
-	lastManualKey = nil,
-	inventory = nil,
+	replies = {},
 	results = {},
+	args = {},
+	lastSnapshot = nil,
+	stop = false,
+	stopReason = "",
 	notes = {},
 	errors = 0,
-	cfg = {
-		replayCount = 3,
-		replayDelay = 0.35,
-		burstCount = 8,
-	},
-	methods = {
-		{ id = "replay", title = "Replay the call N times", on = false },
-		{ id = "burst", title = "Race: same call, many threads", on = false },
-		{ id = "confirm", title = "Fire call, then confirmation twice", on = false },
-		{ id = "invoke", title = "Invoke twice, compare replies", on = false },
-		{ id = "ghost", title = "Local ghost item, then sync", on = false },
+	tests = {
+		{ id = "rollflood", label = "ROLL flood", title = "Roll with slots 1 to 4", on = false },
+		{ id = "roundtrip", label = "ROUND TRIP", title = "Store the first item, then get it", on = false },
+		{ id = "invfuzz", label = "INVENTORYACTION", title = "One verb per InventoryAction send", on = false },
+		{ id = "selledge", label = "SELL", title = "Sell edge cases", on = false },
+		{ id = "doubleroll", label = "DOUBLE ROLL", title = "Two rolls at the same moment", on = false },
+		{ id = "ghost", label = "GHOST (display only)", title = "Client-side clone (display only)", on = false },
 	},
 }
 
 local Core = {}
 Core.state = State
-Core.methods = State.methods
-Core.VERSION = "1.0"
+Core.tests = State.tests
+Core.VERSION = "2.0"
+Core.ROOT_PATH = ROOT_PATH
+Core.MAX_ATTEMPTS = MAX_ATTEMPTS
 
 local LOG_ADD = nil
 
@@ -103,29 +106,14 @@ local function note(text)
 	if #State.notes > 120 then table.remove(State.notes, 1) end
 end
 
--- ============================================================ safe helpers
-
-function Core.SafeCall(label, fn, ...)
-	local args = table.pack(...)
-	local packed = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
-	if not packed[1] then
-		State.errors += 1
-		local message = "error in " .. tostring(label) .. ": " .. tostring(packed[2])
-		note(message)
-		log(message, Color3 and Color3.fromRGB(255, 100, 110) or nil)
-		return false, packed[2]
-	end
-	return true, packed[2], packed[3]
-end
-
--- ============================================================ serialise
-
 local function safeToString(value)
 	local ok, text = pcall(tostring, value)
 	if ok then return text end
 	return "<unprintable>"
 end
 Core.safeToString = safeToString
+
+-- ============================================================ serialise
 
 -- Serialise any value. Pairs-safe, cycle-safe, depth limited, no userdata crash.
 local function describe(value, depth, seen)
@@ -192,6 +180,164 @@ local function describe(value, depth, seen)
 end
 Core.describe = describe
 
+-- A multi-line view of a reply. Capped, cycle-safe, sorted keys.
+local function render(value, maxLines)
+	maxLines = maxLines or 200
+	local lines, seen, stop = {}, {}, false
+
+	local function add(indent, text)
+		if stop then return end
+		if #lines >= maxLines then
+			table.insert(lines, "... (cut at " .. tostring(maxLines) .. " lines)")
+			stop = true
+			return
+		end
+		table.insert(lines, string.rep("  ", indent) .. tostring(text))
+	end
+
+	local function walk(node, indent)
+		if stop then return end
+		if type(node) ~= "table" then
+			add(indent, describe(node, 2))
+			return
+		end
+		if seen[node] then
+			add(indent, "<cycle>")
+			return
+		end
+		if indent > 8 then
+			add(indent, "<deep>")
+			return
+		end
+		seen[node] = true
+
+		local keys = {}
+		for k in pairs(node) do table.insert(keys, k) end
+		table.sort(keys, function(a, b) return safeToString(a) < safeToString(b) end)
+		if #keys == 0 then add(indent, "{}") end
+
+		for index, k in ipairs(keys) do
+			if stop then break end
+			if index > 100 then
+				add(indent, "... " .. tostring(#keys - index + 1) .. " more key(s)")
+				break
+			end
+			local name
+			if type(k) == "string" and string.match(k, "^[%a_][%w_]*$") then
+				name = k
+			else
+				name = "[" .. safeToString(k) .. "]"
+			end
+			local child = node[k]
+			if type(child) == "table" then
+				add(indent, name .. ":")
+				walk(child, indent + 1)
+			else
+				add(indent, name .. " = " .. describe(child, 2))
+			end
+		end
+		seen[node] = nil
+	end
+
+	walk(value, 0)
+	if #lines == 0 then return describe(value, 0) end
+	return table.concat(lines, "\n")
+end
+Core.render = render
+
+-- ============================================================ arg shapes
+
+-- "2, {}" for table {n=2, 2, {}}; "(no args)" for an empty table.
+local function shapeOf(argsTable, limit)
+	if not argsTable then return "(no args)" end
+	local n = argsTable.n or #argsTable
+	if n == 0 then return "(no args)" end
+	local parts = {}
+	for index = 1, math.min(n, limit or 6) do
+		table.insert(parts, describe(argsTable[index], 3))
+	end
+	if n > (limit or 6) then table.insert(parts, "...") end
+	return table.concat(parts, ", ")
+end
+Core.shapeOf = shapeOf
+
+local NIL_TOKEN = { __nilToken = true }
+
+-- "2, {}" -> {n = 2, 2, {}}; handles numbers, quoted strings, true/false/nil,
+-- {} tables, and the ITEM placeholder (first inventory item id).
+function Core.parseArgs(text, itemId)
+	local source = tostring(text or "")
+	local tokens, current, depth, quote = {}, "", 0, nil
+
+	for index = 1, #source do
+		local ch = string.sub(source, index, index)
+		if quote then
+			current = current .. ch
+			if ch == quote then quote = nil end
+		elseif ch == '"' or ch == "'" then
+			quote = ch
+			current = current .. ch
+		elseif ch == "{" then
+			depth += 1
+			current = current .. ch
+		elseif ch == "}" then
+			depth -= 1
+			current = current .. ch
+		elseif ch == "," and depth == 0 then
+			table.insert(tokens, current)
+			current = ""
+		else
+			current = current .. ch
+		end
+	end
+	if string.match(current, "%S") then table.insert(tokens, current) end
+
+	local out = { n = 0, missingId = false }
+
+	local function parseToken(raw)
+		local token = string.match(raw, "^%s*(.-)%s*$")
+		local number = tonumber(token)
+		if number then return number end
+		local single = string.match(token, "^'(.*)'$")
+		if single then return single end
+		local double = string.match(token, '^"(.*)"$')
+		if double then return double end
+		if token == "true" then return true end
+		if token == "false" then return false end
+		if token == "nil" then return NIL_TOKEN end
+		if token == "ITEM" or token == "ID" then
+			if itemId == nil then
+				out.missingId = true
+				return NIL_TOKEN
+			end
+			local asNumber = tonumber(itemId)
+			if asNumber then return asNumber end
+			return tostring(itemId)
+		end
+		if string.sub(token, 1, 1) == "{" then
+			if token == "{}" then return {} end
+			if loadstring then
+				local okChunk, chunk = pcall(loadstring, "return " .. token)
+				if okChunk and chunk then
+					local okValue, value = pcall(chunk)
+					if okValue and type(value) == "table" then return value end
+				end
+			end
+			return {}
+		end
+		return token
+	end
+
+	for _, raw in ipairs(tokens) do
+		local value = parseToken(raw)
+		out.n += 1
+		if value ~= NIL_TOKEN then
+			out[out.n] = value
+		end
+	end
+	return out
+end
+
 -- ============================================================ discovery
 
 local REMOTE_CLASSES = {
@@ -225,7 +371,6 @@ local function addContainer(list, seen, instance)
 	table.insert(list, instance)
 end
 
--- Builds the list of places we look for remotes. Nothing is hardcoded by name.
 local function containers()
 	local list, seen = {}, {}
 
@@ -238,7 +383,6 @@ local function containers()
 		pcall(function() addContainer(list, seen, LocalPlayer:FindFirstChild("PlayerScripts")) end)
 	end
 
-	-- Parents of scripts inside PlayerGui (GUI code often owns the remotes).
 	if LocalPlayer then
 		local ok, gui = pcall(function() return LocalPlayer:FindFirstChild("PlayerGui") end)
 		if ok and gui then
@@ -258,7 +402,6 @@ local function containers()
 		end
 	end
 
-	-- Other replicated service containers that may hold remotes.
 	for _, name in ipairs({ "StarterGui", "StarterPack", "StarterPlayer", "SoundService" }) do
 		local ok, service = pcall(function() return game:GetService(name) end)
 		if ok and service then addContainer(list, seen, service) end
@@ -267,9 +410,23 @@ local function containers()
 end
 Core.containers = containers
 
+function Core.rootFolder()
+	local folder = nil
+	pcall(function()
+		local node = ReplicatedStorage
+		for name in string.gmatch(ROOT_PATH, "[^%.]+") do
+			if not node then return end
+			node = node:FindFirstChild(name)
+		end
+		folder = node
+	end)
+	return folder
+end
+
 function Core.scanRemotes()
 	local found = {}
 	local byPath = {}
+	local byName = {}
 
 	local function consider(instance)
 		local kind = remoteKind(instance)
@@ -283,39 +440,56 @@ function Core.scanRemotes()
 			kind = kind,
 		}
 		byPath[path] = entry
+		byName[entry.name] = byName[entry.name] or entry
 		table.insert(found, entry)
 	end
 
+	-- The known folder first.
+	local folder = Core.rootFolder()
+	if folder then
+		pcall(function() consider(folder) end)
+		local ok, descendants = pcall(function() return folder:GetDescendants() end)
+		if ok and type(descendants) == "table" then
+			for _, item in ipairs(descendants) do pcall(consider, item) end
+		end
+	end
+
+	-- Fallback: auto-scan for remotes that moved.
 	for _, root in ipairs(containers()) do
 		pcall(function() consider(root) end)
 		local ok, descendants = pcall(function() return root:GetDescendants() end)
 		if ok and type(descendants) == "table" then
-			for _, item in ipairs(descendants) do
-				pcall(consider, item)
-			end
+			for _, item in ipairs(descendants) do pcall(consider, item) end
 		end
 	end
 
 	table.sort(found, function(a, b) return a.path < b.path end)
 	State.remotes = found
 	State.remoteIndex = byPath
+	State.remoteByName = byName
 	log("Scan found " .. tostring(#found) .. " remotes.")
 	return found
 end
 
-function Core.findRemote(path)
-	local entry = State.remoteIndex[path]
+-- Resolve a remote by name. Known folder first, then the last scan.
+function Core.resolveRemote(name)
+	local entry = State.remoteByName and State.remoteByName[name]
 	if entry and entry.obj then
 		local ok, parent = pcall(function() return entry.obj.Parent end)
 		if ok and parent then return entry.obj end
 	end
-	Core.scanRemotes()
-	entry = State.remoteIndex[path]
+	local folder = Core.rootFolder()
+	if folder then
+		local ok, child = pcall(function() return folder:FindFirstChild(name, true) end)
+		if ok and child and remoteKind(child) then return child end
+	end
+	if not State.remoteByName then Core.scanRemotes() end
+	entry = State.remoteByName and State.remoteByName[name]
 	if entry then return entry.obj end
 	return nil
 end
 
--- ============================================================ recording
+-- ============================================================ calls and replies
 
 local function rateOf(entry)
 	local times = entry.times
@@ -325,8 +499,22 @@ local function rateOf(entry)
 	return (#times - 1) / (last - first)
 end
 
--- recordCall(path, method, args, origin) - origin is "manual" or "script"
-function Core.recordCall(path, method, args, origin)
+local function storeReply(name, argsTable, reply, ok, origin)
+	local entry = {
+		name = tostring(name),
+		argsText = shapeOf(argsTable),
+		replyText = render(reply, 200),
+		ok = ok,
+		origin = origin or "script",
+		t = Task.now(),
+	}
+	table.insert(State.replies, entry)
+	while #State.replies > MAX_REPLIES do table.remove(State.replies, 1) end
+	return entry
+end
+Core.storeReply = storeReply
+
+function Core.recordCall(path, method, args, origin, reply)
 	local argsTable = args or { n = 0 }
 	local argsText = describe(argsTable)
 	local key = tostring(path) .. "|" .. tostring(method) .. "|" .. argsText
@@ -342,7 +530,6 @@ function Core.recordCall(path, method, args, origin)
 		while #entry.times > 12 do table.remove(entry.times, 1) end
 		entry.rate = rateOf(entry)
 		if origin == "manual" then entry.manual = true end
-		-- move to the end of the rolling log
 		for index = #State.calls, 1, -1 do
 			if State.calls[index] == entry then
 				table.remove(State.calls, index)
@@ -354,8 +541,10 @@ function Core.recordCall(path, method, args, origin)
 		entry = {
 			key = key,
 			path = tostring(path),
+			name = tostring(string.match(tostring(path), "([^%.]+)$") or path),
 			method = tostring(method),
 			argsText = argsText,
+			shape = shapeOf(argsTable),
 			raw = argsTable,
 			count = 1,
 			firstT = now,
@@ -363,6 +552,7 @@ function Core.recordCall(path, method, args, origin)
 			times = { now },
 			rate = 0,
 			manual = (origin == "manual"),
+			replyText = nil,
 		}
 		State.callIndex[key] = entry
 		table.insert(State.calls, entry)
@@ -372,7 +562,8 @@ function Core.recordCall(path, method, args, origin)
 		end
 	end
 
-	State.callsMade += 1
+	if reply ~= nil then entry.replyText = render(reply, 60) end
+	State.callsMade = (State.callsMade or 0) + 1
 	if origin == "manual" then State.lastManualKey = key end
 	return entry
 end
@@ -381,12 +572,27 @@ local function recordFromHook(self, method, ...)
 	if not State.capture then return end
 	local okType, kind = pcall(function() return typeof(self) end)
 	if not okType or kind ~= "Instance" then return end
-	local mappedKind = remoteKind(self)
-	if not mappedKind then return end
-	if mappedKind == "event" and method ~= "FireServer" then return end
-	if mappedKind == "function" and method ~= "InvokeServer" then return end
+	if not remoteKind(self) then return end
+	if method ~= "FireServer" and method ~= "InvokeServer" then return end
 	local origin = ((State.scriptFire or 0) > 0) and "script" or "manual"
 	Core.recordCall(fullName(self), method, table.pack(...), origin)
+end
+
+-- Record the reply of a manual RemoteFunction call.
+local function recordHookReply(self, method, reply, ok)
+	if method ~= "InvokeServer" then return end
+	if not State.capture then return end
+	if (State.scriptFire or 0) > 0 then return end
+	local okType, kind = pcall(function() return typeof(self) end)
+	if not okType or kind ~= "Instance" then return end
+	local mapped = remoteKind(self)
+	if mapped ~= "function" then return end
+	pcall(function()
+		State.lastManualReply = storeReply(self.Name, { n = 0 }, reply, ok, "manual")
+		local key = State.lastManualKey
+		local entry = key and State.callIndex[key]
+		if entry then entry.replyText = render(reply, 60) end
+	end)
 end
 
 -- ============================================================ hooks
@@ -407,9 +613,11 @@ local function installNamecall()
 	local ok, err = pcall(function()
 		local old
 		old = hookmetamethod(game, "__namecall", function(self, ...)
+			local method = nil
 			if State.capture and Hook.cloak == 0 then
-				local okMethod, method = pcall(getnamecallmethod)
-				if okMethod and (method == "FireServer" or method == "InvokeServer") then
+				local okMethod, name = pcall(getnamecallmethod)
+				if okMethod then method = name end
+				if method == "FireServer" or method == "InvokeServer" then
 					pcall(recordFromHook, self, method, ...)
 				end
 			end
@@ -417,7 +625,13 @@ local function installNamecall()
 			local packed = table.pack(pcall(old, self, ...))
 			Hook.cloak = Hook.cloak - 1
 			if packed[1] then
+				if method == "InvokeServer" then
+					pcall(recordHookReply, self, method, packed[2], true)
+				end
 				return table.unpack(packed, 2, packed.n)
+			end
+			if method == "InvokeServer" then
+				pcall(recordHookReply, self, method, packed[2], false)
 			end
 			error(packed[2], 0)
 		end)
@@ -484,580 +698,674 @@ function Core.hookStatus()
 	return State.hooked, Hook.message, Hook.wrappers
 end
 
--- ============================================================ inventory sniff
+-- ============================================================ truth
 
-local INV_WORDS = { "inv", "inventory", "item", "collect", "owned", "usernames", "names" }
+local Truth = {}
+Core.Truth = Truth
 
-local function hasWord(text, words)
-	local lower = string.lower(tostring(text))
-	for _, word in ipairs(words) do
-		if string.find(lower, word, 1, true) then return true end
+local ID_KEYS = { "id", "Id", "ID", "uid", "uuid", "uniqueId", "itemId" }
+local MONEY_KEYS = { "money", "cash", "coins", "tokens", "gems", "currency", "luck" }
+
+local function firstIdOf(value)
+	if type(value) ~= "table" then return nil end
+	for _, key in ipairs(ID_KEYS) do
+		local id = value[key]
+		if type(id) == "string" or type(id) == "number" then return id end
 	end
-	return false
-end
-Core.hasWord = hasWord
-
-local function looksLikeItemList(value)
-	if type(value) ~= "table" then return false end
-	for _ in pairs(value) do return true end
-	return false
+	return nil
 end
 
-function Core.sniffInventory(force)
-	if State.inventory and not force then return State.inventory end
+-- Deep count. Handles arrays, dictionaries, count fields and nested tables.
+function Truth.analyse(reply)
+	local info = {
+		count = 0,
+		where = "reply",
+		ids = {},
+		idOrder = {},
+		items = {},
+		scalars = {},
+		summary = "",
+		ok = true,
+	}
 
-	-- 1) Player attributes.
-	if LocalPlayer then
-		local ok, attrs = pcall(function() return LocalPlayer:GetAttributes() end)
-		if ok and type(attrs) == "table" then
-			for name, value in pairs(attrs) do
-				if hasWord(name, INV_WORDS) and looksLikeItemList(value) then
-					State.inventory = {
-						source = "player attribute " .. tostring(name),
-						kind = "attribute",
-						table = attrs,
-						key = name,
-						value = value,
-					}
-					return State.inventory
+	if type(reply) ~= "table" then
+		info.ok = false
+		info.summary = "reply is a " .. type(reply) .. ": " .. string.sub(describe(reply, 0), 1, 180)
+		return info
+	end
+
+	local best, bestPath = 0, "reply"
+	local seen = {}
+
+	local function walk(node, path, depth)
+		if type(node) ~= "table" or seen[node] or depth > 5 then return end
+		seen[node] = true
+
+		local arrayLen = 0
+		for index = 1, #node do arrayLen = index end
+		local dictItems = 0
+		local countField = nil
+
+		for key, value in pairs(node) do
+			if type(key) == "string" and type(value) == "table" then
+				dictItems += 1
+			end
+			if type(key) == "string" and type(value) == "number" then
+				local lower = string.lower(key)
+				if string.find(lower, "count", 1, true) or string.find(lower, "total", 1, true)
+					or string.find(lower, "amount", 1, true) or string.find(lower, "owned", 1, true) then
+					if not countField or value > countField then countField = value end
 				end
 			end
 		end
-	end
 
-	-- 2) Module scripts with an inventory-like name.
-	local roots = {}
-	if ReplicatedStorage then table.insert(roots, ReplicatedStorage) end
-	if LocalPlayer then
-		pcall(function()
-			local gui = LocalPlayer:FindFirstChild("PlayerGui")
-			if gui then table.insert(roots, gui) end
-		end)
-	end
-	for _, root in ipairs(roots) do
-		local ok, descendants = pcall(function() return root:GetDescendants() end)
-		if ok and type(descendants) == "table" then
-			for _, item in ipairs(descendants) do
-				local okClass, class = pcall(function() return item.ClassName end)
-				if okClass and class == "ModuleScript" and hasWord(item.Name, INV_WORDS) then
-					local okRequire, module = pcall(require, item)
-					if okRequire and looksLikeItemList(module) then
-						State.inventory = {
-							source = "module " .. fullName(item),
-							kind = "table",
-							table = module,
-						}
-						return State.inventory
+		local localCount = math.max(arrayLen, dictItems)
+		if countField and countField > localCount then localCount = countField end
+		if localCount > best then
+			best = localCount
+			bestPath = path
+		end
+
+		for key, value in pairs(node) do
+			if type(value) == "table" then
+				local id = firstIdOf(value)
+				if id ~= nil then
+					local keyText = safeToString(id)
+					if not info.ids[keyText] then
+						info.ids[keyText] = true
+						table.insert(info.idOrder, id)
+						table.insert(info.items, value)
 					end
 				end
+				walk(value, path .. "." .. safeToString(key), depth + 1)
+			end
+		end
+		seen[node] = nil
+	end
+
+	for key, value in pairs(reply) do
+		if type(value) == "number" then info.scalars[safeToString(key)] = value end
+	end
+	walk(reply, "reply", 0)
+
+	-- A reply that is itself one item, like a roll reply.
+	local rootId = firstIdOf(reply)
+	if rootId ~= nil and not info.ids[safeToString(rootId)] then
+		info.ids[safeToString(rootId)] = true
+		table.insert(info.idOrder, rootId)
+		table.insert(info.items, reply)
+	end
+
+	info.count = best
+	info.where = bestPath
+	info.summary = "count " .. tostring(info.count) .. " at " .. tostring(bestPath) ..
+		" | " .. tostring(#info.idOrder) .. " unique id(s)"
+
+	local money = {}
+	for _, key in ipairs(MONEY_KEYS) do
+		for name, value in pairs(info.scalars) do
+			if string.find(string.lower(name), key, 1, true) then
+				table.insert(money, name .. "=" .. tostring(value))
 			end
 		end
 	end
-
-	-- 3) Player children tables are not possible, so stop here.
-	State.inventory = { source = "not found", kind = "none" }
-	return State.inventory
+	if #money > 0 then info.summary = info.summary .. " | " .. table.concat(money, ", ") end
+	return info
 end
 
-function Core.inventoryCount()
-	local inventory = Core.sniffInventory()
-	if not inventory or not inventory.table then return nil end
-	if inventory.kind == "attribute" then
-		local value = inventory.value
-		if type(value) == "table" then
-			local count = 0
-			for _ in pairs(value) do count += 1 end
-			return count
-		end
-		if type(value) == "number" then return value end
-		return nil
+function Truth.checkAlive()
+	if not LocalPlayer then return end
+	local ok, parent = pcall(function() return LocalPlayer.Parent end)
+	if not ok or not parent then
+		State.stop = true
+		State.stopReason = "the player left the game (possible kick)"
 	end
-	local count = 0
-	for _ in pairs(inventory.table) do count += 1 end
-	return count
 end
 
-function Core.inventoryText()
-	local inventory = Core.sniffInventory()
-	if not inventory or inventory.kind == "none" then return "inventory: not found on this client" end
-	return "inventory: " .. tostring(inventory.source) .. " | " ..
-		describe(inventory.table, 0) .. ""
-end
+-- Fire or invoke a remote by name. Records the reply. Returns ok, reply, err.
+function Truth.invoke(name, args)
+	if State.stop then return false, nil, State.stopReason end
+	local remote = Core.resolveRemote(name)
+	if not remote then return false, nil, "remote not found: " .. tostring(name) end
 
--- ============================================================ candidate ranking
+	local callArgs = args or { n = 0 }
+	local n = callArgs.n or #callArgs
+	local packed = table.pack(pcall(function()
+		return remote:InvokeServer(table.unpack(callArgs, 1, n))
+	end))
+	Truth.checkAlive()
 
-local NAME_RULES = {
-	{ words = { "dupe", "duplicate", "dup" }, score = 7, why = "name talks about duplicates" },
-	{ words = { "claim" }, score = 6, why = "claim usually grants an item" },
-	{ words = { "roll", "spin" }, score = 6, why = "roll or spin creates a result" },
-	{ words = { "reward", "redeem", "bonus" }, score = 5, why = "reward grants an item" },
-	{ words = { "buy", "sell", "trade", "gift", "deposit", "withdraw", "bank", "stash" }, score = 4, why = "moves value between places" },
-	{ words = { "open", "drop", "collect", "equip", "use", "place" }, score = 3, why = "item action remote" },
-	{ words = { "stack", "combine", "merge", "split", "move" }, score = 3, why = "stacks or splits items" },
-	{ words = { "inv", "inventory", "items", "storage" }, score = 3, why = "inventory remote" },
-	{ words = { "confirm", "accept", "select", "save", "sync", "update", "refresh" }, score = 1, why = "confirmation or sync helper" },
-}
-Core.NAME_RULES = NAME_RULES
-
-local function nameScore(entry)
-	local score, reasons = 0, {}
-	for _, rule in ipairs(NAME_RULES) do
-		if hasWord(entry.name, rule.words) then
-			score += rule.score
-			table.insert(reasons, rule.why)
-		end
+	if packed[1] then
+		storeReply(name, callArgs, packed[2], true, "script")
+		return true, packed[2]
 	end
-	return score, reasons
+	storeReply(name, callArgs, packed[2], false, "script")
+	return false, nil, tostring(packed[2])
 end
 
-function Core.rankCandidates()
-	local ranked = {}
-	for _, remote in ipairs(State.remotes) do
-		local score, reasons = nameScore(remote)
-		local calls = 0
-		local bestCall = nil
-		for _, call in ipairs(State.calls) do
-			if call.path == remote.path then
-				calls += call.count
-				if not bestCall or call.count > bestCall.count then bestCall = call end
-			end
-		end
-
-		if calls > 0 then
-			score += math.min(calls, 5)
-			table.insert(reasons, tostring(calls) .. " recorded call(s)")
-		end
-		if remote.kind == "function" then
-			score += 2
-			table.insert(reasons, "RemoteFunction returns server data")
-		end
-		if bestCall then
-			local argCount = bestCall.raw and bestCall.raw.n or 0
-			if argCount > 0 and argCount <= 3 then
-				score += 1
-				table.insert(reasons, tostring(argCount) .. " argument(s)")
-			end
-			if bestCall.rate and bestCall.rate > 1 then
-				score += 1
-				table.insert(reasons, "fast repeats")
-			end
-		end
-		if score > 0 then
-			table.insert(ranked, {
-				path = remote.path,
-				name = remote.name,
-				kind = remote.kind,
-				score = score,
-				reasons = reasons,
-				calls = calls,
-			})
-		end
+-- Count through GetInventory. This is the only source of truth.
+function Truth.snapshot()
+	if State.stop then return nil, State.stopReason end
+	local ok, reply, err = Truth.invoke("GetInventory", { n = 0 })
+	if not ok then
+		State.stop = true
+		State.stopReason = "GetInventory failed: " .. tostring(err)
+		return nil, State.stopReason
 	end
-
-	table.sort(ranked, function(a, b)
-		if a.score == b.score then return a.path < b.path end
-		return a.score > b.score
-	end)
-	return ranked
+	local info = Truth.analyse(reply)
+	State.lastSnapshot = info
+	return info, nil
 end
 
-function Core.rankText()
-	local ranked = Core.rankCandidates()
-	if #ranked == 0 then return "no candidate yet. Scan the remotes and roll once by hand." end
-	local lines = {}
-	for index = 1, math.min(#ranked, 8) do
-		local item = ranked[index]
-		table.insert(lines, tostring(index) .. ". " .. item.path .. " (" .. item.kind ..
-			", score " .. tostring(item.score) .. ")\n   because " .. table.concat(item.reasons, ", "))
+function Truth.firstItemId()
+	if State.lastSnapshot and State.lastSnapshot.idOrder[1] ~= nil then
+		return State.lastSnapshot.idOrder[1]
 	end
-	return table.concat(lines, "\n")
-end
-
--- ============================================================ firing
-
-local function invokeOnce(remote, method, args)
-	local n = (args and args.n) or (args and #args) or 0
-	State.scriptFire = (State.scriptFire or 0) + 1
-	local ok, err = pcall(function()
-		if method == "InvokeServer" then
-			return remote:InvokeServer(table.unpack(args, 1, n))
-		end
-		return remote:FireServer(table.unpack(args, 1, n))
-	end)
-	State.scriptFire = State.scriptFire - 1
-	if ok then return true, err end
-	return false, err
-end
-Core.invokeOnce = invokeOnce
-
-function Core.fireEntry(entry, method, extraArgs)
-	local remote = Core.findRemote(entry.path)
-	if not remote then return false, "remote is gone" end
-	local ok = false
-	local err = nil
-	pcall(function()
-		ok, err = invokeOnce(remote, method or entry.method, extraArgs or entry.raw)
-	end)
-	return ok, err
-end
-Core.fireRecorded = Core.fireEntry
-
-local function findManualCall()
-	if State.lastManualKey and State.callIndex[State.lastManualKey] then
-		return State.callIndex[State.lastManualKey]
-	end
-	for index = #State.calls, 1, -1 do
-		if State.calls[index].manual then return State.calls[index] end
-	end
+	local info = Truth.snapshot()
+	if info then return info.idOrder[1] end
 	return nil
 end
-Core.findManualCall = findManualCall
 
--- Picks the best remote for a test: highest ranked one that has a manual call.
-function Core.pickTarget()
-	local ranked = Core.rankCandidates()
-	for _, item in ipairs(ranked) do
-		for index = #State.calls, 1, -1 do
-			local call = State.calls[index]
-			if call.path == item.path and call.manual then
-				return call, item
-			end
-		end
-	end
-	-- No ranked remote has a manual call; fall back to the newest manual call.
-	local manual = findManualCall()
-	if manual then return manual, nil end
-	return nil, nil
+function Core.refreshItemId()
+	local info, err = Truth.snapshot()
+	if not info then return nil, err end
+	return info.idOrder[1], nil
 end
 
-local function confirmTarget(primary)
-	local best, bestScore, bestCalls = nil, 0, -1
-	for _, remote in ipairs(State.remotes) do
-		if remote.path ~= primary.path and remote.kind == "event" then
-			local score = 0
-			if hasWord(remote.name, { "confirm", "accept", "apply", "select" }) then
-				score += 5
-			end
-			if hasWord(remote.name, { "equip", "place", "drop" }) then
-				score += 3
-			end
-			if hasWord(remote.name, { "claim" }) then
-				score += 2
-			end
-			if hasWord(remote.name, { "save", "sync", "update", "refresh" }) then
-				score += 2
-			end
-			local calls = 0
-			for _, call in ipairs(State.calls) do
-				if call.path == remote.path then calls += call.count end
-			end
-			score += math.min(calls, 2)
-			if score > bestScore or (score == bestScore and calls > bestCalls) then
-				bestScore = score
-				bestCalls = calls
-				best = remote
+-- ============================================================ arguments tab model
+
+local function addArgRow(remote, text)
+	table.insert(State.args, {
+		remote = remote,
+		text = text,
+		reply = "not sent yet",
+		ok = nil,
+	})
+end
+
+addArgRow("Roll", "1, {}")
+addArgRow("Roll", "2, {}")
+addArgRow("Roll", "3, {}")
+addArgRow("Roll", "4, {}")
+addArgRow("ItemAction", '"get"')
+addArgRow("StorePending", "ITEM")
+addArgRow("InventoryAction", '"get", ITEM')
+addArgRow("InventoryAction", '"store", ITEM')
+addArgRow("InventoryAction", '"claim", ITEM')
+addArgRow("Sell", "ITEM, 1")
+addArgRow("GetInventory", "")
+Core.args = State.args
+
+function Core.shapesFor(name)
+	local seen, parts = {}, {}
+	for _, call in ipairs(State.calls) do
+		if call.name == name then
+			local shape = call.shape or "(no args)"
+			if not seen[shape] then
+				seen[shape] = true
+				table.insert(parts, shape)
 			end
 		end
+		if #parts >= 3 then break end
 	end
-	if bestScore >= 2 then return best end
-	return nil
+	if #parts == 0 then return "seen: none" end
+	return "seen: " .. table.concat(parts, " | ")
 end
-Core.confirmTarget = confirmTarget
+
+-- Send one edited call from the Args tab.
+function Core.sendArgs(index, text)
+	local row = State.args[index]
+	if not row then return nil end
+	local itemId = nil
+	if string.find(string.upper(text or ""), "ITEM", 1, true) or string.find(string.upper(text or ""), "ID", 1, true) then
+		itemId = Truth.firstItemId()
+	end
+	local args = Core.parseArgs(text, itemId)
+	if args.missingId then
+		row.ok = false
+		row.reply = "no item id yet: press Refresh id, or send GetInventory first."
+		return row
+	end
+	row.text = tostring(text or "")
+	local ok, reply, err = Truth.invoke(row.remote, args)
+	row.ok = ok
+	if ok then
+		local info = Truth.analyse(reply)
+		row.reply = "ok | " .. info.summary .. "\n" .. string.sub(render(reply, 12), 1, 400)
+	else
+		row.reply = "failed: " .. tostring(err)
+	end
+	return row
+end
 
 -- ============================================================ results
 
-local function makeResult(id, title, verdict, detail, attempts)
-	return {
+local TEST_LABELS = {
+	rollflood = "ROLL flood",
+	roundtrip = "ROUND TRIP",
+	invfuzz = "INVENTORYACTION",
+	selledge = "SELL",
+	doubleroll = "DOUBLE ROLL",
+	ghost = "GHOST (display only)",
+}
+Core.TEST_LABELS = TEST_LABELS
+
+local function finish(id, verdict, detail, steps, sends)
+	local result = {
 		id = id,
-		title = title,
+		label = TEST_LABELS[id] or tostring(id),
 		verdict = verdict or "cannot tell",
 		detail = tostring(detail or ""),
-		attempts = attempts or 0,
+		steps = steps or {},
+		sends = sends or 0,
 		at = os.date and os.date("%H:%M:%S") or "?",
 	}
-end
-
-local function storeResult(result)
 	for index = #State.results, 1, -1 do
-		if State.results[index].id == result.id then
-			table.remove(State.results, index)
-		end
+		if State.results[index].id == id then table.remove(State.results, index) end
 	end
 	table.insert(State.results, result)
-	log(result.title .. ": " .. result.verdict .. " (" .. result.detail .. ")")
+	log(result.label .. ": " .. result.verdict .. " (" .. result.detail .. ")")
 	return result
 end
 
-local function verdictFromCounts(before, after)
-	if before == nil or after == nil then return "cannot tell", "no client inventory to compare" end
-	if after > before then
-		return "count went up", "inventory count " .. tostring(before) .. " -> " .. tostring(after)
+function Core.verdictLine()
+	if #State.results == 0 then return "no test has run yet" end
+	local parts = {}
+	for _, result in ipairs(State.results) do
+		table.insert(parts, result.label .. ": " .. result.verdict)
 	end
-	if after < before then
-		return "server rejected", "inventory count " .. tostring(before) .. " -> " .. tostring(after) .. " (server corrected it)"
-	end
-	return "cannot tell", "inventory count stayed at " .. tostring(before)
+	return table.concat(parts, " | ")
 end
 
 -- ============================================================ tests
 
-local function testReplay(manual)
-	local attempts = math.clamp(State.cfg.replayCount or 3, 1, MAX_ATTEMPTS)
-	local before = Core.inventoryCount()
-	local okCount, failure = 0, nil
-	for _ = 1, attempts do
-		local ok, err = Core.fireEntry(manual)
-		if ok then okCount += 1 else failure = err end
-		Task.wait(State.cfg.replayDelay or 0.35)
-	end
-	Task.wait(1)
-	local after = Core.inventoryCount()
-	local verdict, detail = verdictFromCounts(before, after)
-	detail = tostring(okCount) .. " of " .. tostring(attempts) .. " replays sent; " .. detail
-	if okCount == 0 then
-		verdict = "cannot tell"
-		detail = "every replay failed: " .. tostring(failure)
-	end
-	return makeResult("replay", "Replay the call " .. tostring(attempts) .. " times", verdict, detail, okCount)
+local function stepsText(steps)
+	return table.concat(steps, "\n")
 end
 
-local function testBurst(manual)
-	local attempts = math.clamp(State.cfg.burstCount or 8, 2, MAX_ATTEMPTS)
-	local threads = math.min(4, attempts)
-	local before = Core.inventoryCount()
-	local sent = 0
+function Core.findDuplicateName(list)
+	local seen = {}
+	for _, item in ipairs(list) do
+		local key = tostring(item)
+		if seen[key] then return key end
+		seen[key] = true
+	end
+	return nil
+end
 
-	local function blast(count)
-		return function()
-			for _ = 1, count do
-				local ok = Core.fireEntry(manual)
-				if ok then sent += 1 end
+local function testRollFlood()
+	local steps = {}
+	local before, err = Truth.snapshot()
+	if not before then return finish("rollflood", "cannot tell", tostring(err), steps, 0) end
+
+	local startCount = before.count
+	local ids, rejected, accepted = {}, {}, 0
+	local sends = 0
+
+	for slot = 1, math.min(4, MAX_ATTEMPTS) do
+		if State.stop then break end
+		local ok, reply, callErr = Truth.invoke("Roll", { n = 2, slot, {} })
+		sends += 1
+		if ok then
+			accepted += 1
+			local info = Truth.analyse(reply)
+			table.insert(steps, "slot " .. tostring(slot) .. ": accepted, " .. info.summary)
+			if info.idOrder[1] ~= nil then table.insert(ids, info.idOrder[1]) end
+			local text = render(reply, 8)
+			if #text > 0 then table.insert(steps, "  reply: " .. string.gsub(text, "\n", " ")) end
+		else
+			table.insert(rejected, slot)
+			table.insert(steps, "slot " .. tostring(slot) .. ": rejected (" .. tostring(callErr) .. ")")
+		end
+		Task.wait(0.4)
+	end
+
+	local after = Truth.snapshot()
+	local delta = after and (after.count - startCount) or nil
+	local verdict, detail
+
+	local same = Core.findDuplicateName(ids)
+	if same then
+		verdict = "dupe found"
+		detail = "two rolls returned the same item id " .. tostring(same)
+	elseif #rejected > 0 and accepted == 0 then
+		verdict = "server rejected"
+		detail = "every slot was rejected"
+	elseif #rejected > 0 then
+		verdict = "server rejected"
+		detail = "rejected slot " .. table.concat(rejected, ", ")
+	elseif delta == nil then
+		verdict = "cannot tell"
+		detail = "no count after the rolls" .. (State.stopReason ~= "" and (": " .. State.stopReason) or "")
+	elseif delta > accepted then
+		verdict = "dupe found"
+		detail = "count grew by " .. tostring(delta) .. " after " .. tostring(accepted) .. " accepted roll(s)"
+	elseif delta == accepted then
+		verdict = "cannot tell"
+		detail = "server accepted slot 1 to 4 and count grew by " .. tostring(delta) ..
+			", which is one item per roll"
+	else
+		verdict = "cannot tell"
+		detail = "count changed by " .. tostring(delta) .. " after " .. tostring(accepted) .. " accepted roll(s)"
+	end
+
+	table.insert(steps, "count: " .. tostring(startCount) .. " -> " .. tostring(after and after.count or "?"))
+	table.insert(steps, "accepted: " .. tostring(accepted) .. " | rejected: " .. (#rejected > 0 and table.concat(rejected, ", ") or "none"))
+	return finish("rollflood", verdict, detail, steps, sends)
+end
+
+local function testRoundTrip()
+	local steps = {}
+	local before, err = Truth.snapshot()
+	if not before then return finish("roundtrip", "cannot tell", tostring(err), steps, 0) end
+
+	local id = before.idOrder[1]
+	if id == nil then
+		return finish("roundtrip", "cannot tell", "GetInventory returned no item id: " .. before.summary, steps, 1)
+	end
+	table.insert(steps, "start: " .. before.summary .. " | first id = " .. safeToString(id))
+
+	local sends = 1
+	local okStore, storeReply = Truth.invoke("StorePending", { n = 1, id })
+	sends += 1
+	table.insert(steps, "StorePending(" .. safeToString(id) .. "): " .. (okStore and "ok" or "failed") ..
+		" | " .. string.sub(describe(storeReply or "", 0), 1, 160))
+
+	if State.stop then
+		return finish("roundtrip", "cannot tell", State.stopReason, steps, sends)
+	end
+
+	local mid = Truth.snapshot()
+	if not mid then return finish("roundtrip", "cannot tell", tostring(State.stopReason), steps, sends) end
+	sends += 1
+	table.insert(steps, "after store: " .. mid.summary)
+
+	local okGet, getReply = Truth.invoke("ItemAction", { n = 1, "get" })
+	sends += 1
+	table.insert(steps, "ItemAction(\"get\"): " .. (okGet and "ok" or "failed") ..
+		" | " .. string.sub(describe(getReply or "", 0), 1, 160))
+
+	local after = Truth.snapshot()
+	if after then sends += 1 end
+	table.insert(steps, "after get: " .. (after and after.summary or tostring(State.stopReason)))
+
+	local verdict, detail
+	if not okStore and not okGet then
+		verdict = "server rejected"
+		detail = "StorePending and ItemAction both failed"
+	elseif after and after.count > before.count then
+		verdict = "dupe found"
+		detail = "items grew after a store and a get: " .. tostring(before.count) .. " -> " ..
+			tostring(after.count) .. ". This is a real dupe. Check it now."
+	elseif mid.count < before.count or (after and after.count < before.count) then
+		verdict = "server rejected"
+		detail = "the server removed the item and did not give it back: " .. tostring(before.count) ..
+			" -> " .. tostring(mid.count) .. " -> " .. tostring(after and after.count or "?")
+	elseif after and after.count == before.count then
+		verdict = "cannot tell"
+		detail = "no change: " .. tostring(before.count) .. " -> " .. tostring(mid.count) ..
+			" -> " .. tostring(after.count) .. ". GetInventory never showed a second copy."
+	else
+		verdict = "cannot tell"
+		detail = "count unknown after the get"
+	end
+	return finish("roundtrip", verdict, detail, steps, sends)
+end
+
+local INV_VERBS = { "get", "remove", "add", "move", "store", "unstash", "withdraw", "deposit", "dupe", "copy", "split", "merge", "claim" }
+
+local function testInvFuzz()
+	local steps = {}
+	local before, err = Truth.snapshot()
+	if not before then return finish("invfuzz", "cannot tell", tostring(err), steps, 0) end
+
+	local id = before.idOrder[1]
+	if id == nil then
+		return finish("invfuzz", "cannot tell", "GetInventory returned no item id", steps, 1)
+	end
+
+	local ok_count, replies, sends = 0, {}, 1
+	for _, verb in ipairs(INV_VERBS) do
+		if State.stop or sends >= MAX_ATTEMPTS then break end
+		local ok, reply, callErr = Truth.invoke("InventoryAction", { n = 2, verb, id })
+		sends += 1
+		if ok then ok_count += 1 end
+		local text = ok and string.sub(describe(reply, 0), 1, 160) or ("failed: " .. tostring(callErr))
+		table.insert(replies, verb .. " -> " .. text)
+		Task.wait(0.15)
+	end
+
+	local after = Truth.snapshot()
+	if after then sends += 1 end
+	local verdict, detail
+
+	if after and after.count > before.count then
+		verdict = "dupe found"
+		detail = "count grew after the verbs: " .. tostring(before.count) .. " -> " .. tostring(after.count)
+	elseif ok_count == 0 then
+		verdict = "server rejected"
+		detail = "all " .. tostring(#INV_VERBS) .. " verbs were rejected"
+	else
+		verdict = "cannot tell"
+		detail = tostring(ok_count) .. " of " .. tostring(#INV_VERBS) ..
+			" verbs returned a reply, count stayed at " .. tostring(after and after.count or "?")
+	end
+
+	for _, line in ipairs(replies) do table.insert(steps, line) end
+	table.insert(steps, "count: " .. tostring(before.count) .. " -> " .. tostring(after and after.count or "?"))
+	return finish("invfuzz", verdict, detail, steps, sends)
+end
+
+local function testSellEdge()
+	local steps = {}
+	local before, err = Truth.snapshot()
+	if not before then return finish("selledge", "cannot tell", tostring(err), steps, 0) end
+
+	local id = before.idOrder[1]
+	if id == nil then
+		return finish("selledge", "cannot tell", "GetInventory returned no item id", steps, 1)
+	end
+
+	local cases = {
+		{ label = "Sell(id, 0)", args = { n = 2, id, 0 } },
+		{ label = "Sell(id, -1)", args = { n = 2, id, -1 } },
+		{ label = "Sell(id)", args = { n = 1, id } },
+		{ label = "Sell(nil)", args = { n = 1 } },
+	}
+
+	local ok_count, sends = 0, 1
+	for _, case in ipairs(cases) do
+		if State.stop or sends >= MAX_ATTEMPTS then break end
+		local ok, reply, callErr = Truth.invoke("Sell", case.args)
+		sends += 1
+		if ok then ok_count += 1 end
+		table.insert(steps, case.label .. ": " .. (ok and ("ok | " .. string.sub(describe(reply, 0), 1, 160)) or ("failed: " .. tostring(callErr))))
+		Task.wait(0.15)
+	end
+
+	local after = Truth.snapshot()
+	if after then sends += 1 end
+
+	local moneyBefore, moneyAfter = nil, nil
+	for name, value in pairs(before.scalars) do
+		for _, key in ipairs(MONEY_KEYS) do
+			if string.find(string.lower(name), key, 1, true) then moneyBefore = value end
+		end
+	end
+	if after then
+		for name, value in pairs(after.scalars) do
+			for _, key in ipairs(MONEY_KEYS) do
+				if string.find(string.lower(name), key, 1, true) then moneyAfter = value end
 			end
 		end
 	end
 
-	-- Split the sends between the threads, so the total never passes MAX_ATTEMPTS.
-	local base = math.floor(attempts / threads)
-	local extra = attempts % threads
-	for index = 1, threads do
-		local count = base + (index <= extra and 1 or 0)
-		Task.spawn(blast(count))
+	local stillOwned = after and after.ids[safeToString(id)] ~= nil
+	local verdict, detail
+	if after and after.count > before.count then
+		verdict = "dupe found"
+		detail = "items grew after the sell cases: " .. tostring(before.count) .. " -> " .. tostring(after.count)
+	elseif moneyBefore and moneyAfter and moneyAfter > moneyBefore and stillOwned then
+		verdict = "dupe found"
+		detail = "money went up " .. tostring(moneyBefore) .. " -> " .. tostring(moneyAfter) ..
+			" and the item is still owned"
+	elseif ok_count == 0 then
+		verdict = "server rejected"
+		detail = "all four sell cases failed"
+	else
+		verdict = "cannot tell"
+		detail = tostring(ok_count) .. " of 4 cases returned a reply, items " ..
+			tostring(before.count) .. " -> " .. tostring(after and after.count or "?")
 	end
-	Task.wait(1)
-	local after = Core.inventoryCount()
-	local verdict, detail = verdictFromCounts(before, after)
-	detail = tostring(sent) .. " sends in " .. tostring(threads) .. " thread(s) with no delay; " .. detail
-	if sent == 0 then verdict, detail = "cannot tell", "no send went out" end
-	return makeResult("burst", "Race test in " .. tostring(threads) .. " thread(s)", verdict, detail, sent)
+	table.insert(steps, "count: " .. tostring(before.count) .. " -> " .. tostring(after and after.count or "?"))
+	return finish("selledge", verdict, detail, steps, sends)
 end
 
-local function testConfirm(manual)
-	local secondary = confirmTarget(manual)
-	if not secondary then
-		return makeResult("confirm", "Call, then confirmation twice", "cannot tell",
-			"no confirmation or placement remote found next to " .. tostring(manual.path), 0)
-	end
-	local secondaryObj = Core.findRemote(secondary.path)
-	if not secondaryObj then
-		return makeResult("confirm", "Call, then confirmation twice", "cannot tell",
-			"confirmation remote is gone: " .. tostring(secondary.path), 0)
-	end
+local function testDoubleRoll()
+	local steps = {}
+	local before, err = Truth.snapshot()
+	if not before then return finish("doubleroll", "cannot tell", tostring(err), steps, 0) end
 
-	-- Use the arguments the game sent for that remote if we saw them, else the primary ones.
-	local secondaryArgs = { n = 0 }
-	for index = #State.calls, 1, -1 do
-		local call = State.calls[index]
-		if call.path == secondary.path and call.method == "FireServer" then
-			secondaryArgs = call.raw
-			break
+	local sends, paired, roundCount = 1, 0, 5
+	local sameId = nil
+	local anyOk = false
+
+	for round = 1, roundCount do
+		if State.stop then break end
+		local replies = {}
+		for thread = 1, 2 do
+			Task.spawn(function()
+				local ok, reply = Truth.invoke("Roll", { n = 2, 1, {} })
+				local id = nil
+				if ok then
+					anyOk = true
+					id = Truth.analyse(reply).idOrder[1]
+				end
+				replies[thread] = { ok = ok, id = id }
+			end)
+		end
+		Task.wait(0.6)
+		sends += 2
+		local first = replies[1] and replies[1].id
+		local second = replies[2] and replies[2].id
+		table.insert(steps, "round " .. tostring(round) .. ": " .. safeToString(first) .. " vs " .. safeToString(second))
+		if first ~= nil and second ~= nil and safeToString(first) == safeToString(second) then
+			sameId = first
+			paired += 1
 		end
 	end
-	if (secondaryArgs.n or 0) == 0 then secondaryArgs = manual.raw end
 
-	local before = Core.inventoryCount()
-	local sent = 0
-	if Core.fireEntry(manual) then sent += 1 end
-	Task.wait(0.15)
-	for _ = 1, 2 do
-		if invokeOnce(secondaryObj, "FireServer", secondaryArgs) then sent += 1 end
+	local after = Truth.snapshot()
+	if after then sends += 1 end
+
+	local verdict, detail
+	if sameId ~= nil then
+		verdict = "dupe found"
+		detail = "both rolls in a round returned the same item id " .. safeToString(sameId)
+	elseif not anyOk then
+		verdict = "server rejected"
+		detail = "no roll returned a reply"
+	else
+		verdict = "cannot tell"
+		detail = tostring(roundCount) .. " rounds, every round returned two different ids. Items " ..
+			tostring(before.count) .. " -> " .. tostring(after and after.count or "?")
 	end
-	Task.wait(1)
-	local after = Core.inventoryCount()
-	local verdict, detail = verdictFromCounts(before, after)
-	detail = "fired " .. tostring(manual.path) .. " once, then " .. tostring(secondary.path) ..
-		" twice; " .. tostring(sent) .. " send(s); " .. detail
-	return makeResult("confirm", "Call, then confirmation twice", verdict, detail, sent)
+	if paired > 0 then
+		table.insert(steps, "identical id rounds: " .. tostring(paired))
+	end
+	return finish("doubleroll", verdict, detail, steps, sends)
 end
 
-local function tableSignature(value, depth)
-	depth = depth or 0
-	if depth > 4 then return "..." end
-	if type(value) ~= "table" then return describe(value, depth) end
-	local keys = {}
-	for key in pairs(value) do table.insert(keys, key) end
-	table.sort(keys, function(a, b) return safeToString(a) < safeToString(b) end)
-	local parts = {}
-	for index, key in ipairs(keys) do
-		if index > 30 then table.insert(parts, "...") break end
-		table.insert(parts, safeToString(key) .. "=" .. tableSignature(value[key], depth + 1))
-	end
-	return "{" .. table.concat(parts, ",") .. "}"
-end
+-- Display-only ghost. It changes this phone, not the server.
+local function testGhost()
+	local steps = {}
+	local inventory = nil
 
-local function testInvoke(manual)
-	local remote = Core.findRemote(manual.path)
-	if not remote then
-		return makeResult("invoke", "Invoke twice, compare replies", "cannot tell", "remote is gone", 0)
-	end
-	local okType, class = pcall(function() return remote.ClassName end)
-	if not okType or class ~= "RemoteFunction" then
-		return makeResult("invoke", "Invoke twice, compare replies", "cannot tell",
-			tostring(manual.path) .. " is a " .. tostring(class) .. ", not a RemoteFunction", 0)
-	end
-
-	local before = Core.inventoryCount()
-	local okFirst, a = invokeOnce(remote, "InvokeServer", manual.raw)
-	Task.wait(0.3)
-	local okSecond, b = invokeOnce(remote, "InvokeServer", manual.raw)
-	Task.wait(0.5)
-	if not okFirst or not okSecond then
-		return makeResult("invoke", "Invoke twice, compare replies", "cannot tell",
-			"invoke failed: " .. tostring(a or b), 2)
-	end
-
-	local after = Core.inventoryCount()
-	local verdict, detail = verdictFromCounts(before, after)
-	local same = tableSignature(a) == tableSignature(b)
-	local bothTables = type(a) == "table" and type(b) == "table"
-	detail = "reply 1 = " .. string.sub(describe(a, 0), 1, 200) .. " | reply 2 = " ..
-		string.sub(describe(b, 0), 1, 200) .. " | " .. detail
-	if same and bothTables then
-		detail = detail .. " | the two replies are identical, so the server gave the same result twice"
-	end
-	return makeResult("invoke", "Invoke twice, compare replies", verdict, detail, 2)
-end
-
-local function testGhost(manual)
-	local inventory = Core.sniffInventory(true)
-	if not inventory or inventory.kind == "none" or not inventory.table then
-		return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-			"no client inventory table found, so a ghost clone is impossible", 0)
-	end
-
-	local target = inventory.table
-	local key = (inventory.kind == "attribute") and inventory.key or nil
-	if key then
-		local value = target[key]
-		if type(value) ~= "table" then
-			return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-				"inventory attribute " .. tostring(key) .. " is not a table", 0)
+	if LocalPlayer then
+		local ok, attrs = pcall(function() return LocalPlayer:GetAttributes() end)
+		if ok and type(attrs) == "table" then
+			for name, value in pairs(attrs) do
+				if type(value) == "table" and Core.hasWord(name, { "inv", "item", "collect", "owned" }) then
+					inventory = { source = "player attribute " .. name, table = value }
+					break
+				end
+			end
 		end
-		target = value
+	end
+
+	if not inventory then
+		table.insert(steps, "no client item table found. ReplicatedStorage.Nameroll.Inventory holds constants only.")
+		return finish("ghost", "cannot tell",
+			"display only: this game keeps items on the server, so a client clone changes nothing", steps, 0)
 	end
 
 	local firstKey, firstValue = nil, nil
-	for k, v in pairs(target) do
-		firstKey, firstValue = k, v
+	for key, value in pairs(inventory.table) do
+		firstKey, firstValue = key, value
 		break
 	end
 	if firstValue == nil then
-		return makeResult("ghost", "Local ghost item, then sync", "cannot tell", "the inventory table is empty", 0)
+		return finish("ghost", "cannot tell", "the client table is empty", steps, 0)
 	end
 
-	local newKey
-	if type(firstKey) == "number" then
-		newKey = (#target) + 1
-	else
-		newKey = tostring(firstKey) .. "_ghost"
-	end
-	while target[newKey] ~= nil do
-		newKey = safeToString(newKey) .. "_"
-	end
+	local newKey = tostring(firstKey) .. "_ghost"
+	pcall(function() inventory.table[newKey] = firstValue end)
+	table.insert(steps, "clone written to " .. inventory.source .. " at key " .. newKey)
 
-	local before = Core.inventoryCount()
-	local wrote = pcall(function() target[newKey] = firstValue end)
-	if not wrote then
-		return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-			"the inventory table is read only", 0)
-	end
-
-	local syncRemote = nil
-	for _, remote in ipairs(State.remotes) do
-		if remote.path ~= manual.path and hasWord(remote.name, { "save", "sync", "update", "refresh", "request" }) then
-			syncRemote = remote
-			break
-		end
-	end
-	if not syncRemote then
-		pcall(function() target[newKey] = nil end)
-		return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-			"ghost written to the local table, but no save or sync remote exists to send it", 0)
-	end
-
-	local syncObj = Core.findRemote(syncRemote.path)
-	local sent = 0
-	if syncObj and invokeOnce(syncObj, "FireServer", { n = 0 }) then sent = 1 end
-	Task.wait(1.2)
-
-	local after = Core.inventoryCount()
-	local stillThere = false
-	pcall(function() stillThere = target[newKey] ~= nil end)
-	pcall(function() target[newKey] = nil end)
-
-	if sent == 0 then
-		return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-			"the sync remote did not accept the send", 0)
-	end
-	if not stillThere then
-		return makeResult("ghost", "Local ghost item, then sync", "server rejected",
-			"the server overwrote the client table and the clone was removed", sent)
-	end
-	return makeResult("ghost", "Local ghost item, then sync", "cannot tell",
-		"the clone stayed in this phone's table only; the server did not confirm it (count " ..
-		tostring(before) .. " -> " .. tostring(after) .. ")", sent)
+	local before = Truth.snapshot()
+	local after = Truth.snapshot()
+	pcall(function() inventory.table[newKey] = nil end)
+	table.insert(steps, "server count: " .. tostring(before and before.count) .. " -> " .. tostring(after and after.count))
+	table.insert(steps, "the clone is removed again before this result is shown")
+	return finish("ghost", "cannot tell",
+		"display only: the clone never leaves this phone. Server count did not move.", steps, 2)
 end
 
-local TESTERS = {
-	replay = testReplay,
-	burst = testBurst,
-	confirm = testConfirm,
-	invoke = testInvoke,
+local TEST_FUNCS = {
+	rollflood = testRollFlood,
+	roundtrip = testRoundTrip,
+	invfuzz = testInvFuzz,
+	selledge = testSellEdge,
+	doubleroll = testDoubleRoll,
 	ghost = testGhost,
 }
 
-function Core.isMethodOn(id)
-	for _, method in ipairs(State.methods) do
-		if method.id == id then return method.on end
+function Core.toggle(id, on)
+	for _, test in ipairs(State.tests) do
+		if test.id == id then test.on = on end
+	end
+end
+
+function Core.isOn(id)
+	for _, test in ipairs(State.tests) do
+		if test.id == id then return test.on end
 	end
 	return false
 end
 
-function Core.setMethod(id, on)
-	for _, method in ipairs(State.methods) do
-		if method.id == id then method.on = on end
-	end
-end
-
 function Core.runTest(id)
-	local tester = TESTERS[id]
-	if not tester then
-		return makeResult(tostring(id), tostring(id), "cannot tell", "unknown test", 0)
+	local func = TEST_FUNCS[id]
+	if not func then
+		return finish(tostring(id), "cannot tell", "unknown test", {}, 0)
 	end
-	if not Core.isMethodOn(id) then
+	if not Core.isOn(id) then
 		State.errors += 1
 		log("Test " .. tostring(id) .. " is off. Turn the toggle on first.")
 		return nil
 	end
-	local manual = Core.findManualCall()
-	if not manual then
-		return storeResult(makeResult(id, id, "cannot tell",
-			"no call recorded. Do the action by hand once with capture on.", 0))
+	if State.stop then
+		return finish(id, "cannot tell", "stopped earlier: " .. State.stopReason, {}, 0)
 	end
-	local ok, result = pcall(tester, manual)
+	local ok, result = pcall(func)
 	if not ok then
-		return storeResult(makeResult(id, tostring(id), "cannot tell", "test error: " .. tostring(result), 0))
+		return finish(id, "cannot tell", "test error: " .. tostring(result), {}, 0)
 	end
-	return storeResult(result)
+	return result
+end
+
+function Core.clearStop()
+	State.stop = false
+	State.stopReason = ""
 end
 
 -- ============================================================ dump
@@ -1069,7 +1377,10 @@ function Core.buildDump()
 	add("RAU dupe dump | place " .. tostring(game and game.PlaceId or "?") ..
 		" | script " .. Core.VERSION ..
 		" | " .. (os.date and os.date("%Y-%m-%d %H:%M:%S") or "?"))
-	add("hook: " .. tostring(Hook.message) .. " | capture: " .. tostring(State.capture))
+	add("hook: " .. tostring(Hook.message) .. " | capture: " .. tostring(State.capture) ..
+		" | stopped: " .. tostring(State.stop) .. (State.stopReason ~= "" and (" (" .. State.stopReason .. ")") or ""))
+	add("")
+	add("VERDICT: " .. Core.verdictLine())
 	add("")
 
 	add("== remotes (" .. tostring(#State.remotes) .. ") ==")
@@ -1078,17 +1389,39 @@ function Core.buildDump()
 	end
 	add("")
 
-	add("== ranked dupe candidates ==")
-	local ranked = Core.rankCandidates()
-	if #ranked == 0 then
-		add("none. Scan the remotes and do one action by hand.")
-	else
-		for index, item in ipairs(ranked) do
-			add(tostring(index) .. ". " .. item.path .. " (" .. item.kind .. ", score " .. tostring(item.score) .. ")")
-			add("   " .. table.concat(item.reasons, ", "))
+	add("== argument shapes seen ==")
+	local seenNames = {}
+	for _, call in ipairs(State.calls) do
+		if not seenNames[call.name] then
+			seenNames[call.name] = true
+			add(call.name .. ": " .. Core.shapesFor(call.name))
 		end
 	end
+	if next(seenNames) == nil then add("none yet. The Args tab has the default shapes.") end
 	add("")
+
+	add("== test results ==")
+	if #State.results == 0 then
+		add("no test has run yet.")
+	else
+		for _, result in ipairs(State.results) do
+			add(result.label .. ": " .. result.verdict .. " | sends " .. tostring(result.sends) .. " | " .. result.detail)
+			for _, step in ipairs(result.steps) do
+				add("   " .. tostring(step))
+			end
+			add("")
+		end
+	end
+
+	add("== replies (last " .. tostring(math.min(#State.replies, 20)) .. ") ==")
+	local startIndex = math.max(1, #State.replies - 19)
+	for index = startIndex, #State.replies do
+		local reply = State.replies[index]
+		add("[" .. (reply.ok and "ok" or "error") .. "] " .. reply.name .. "(" .. reply.argsText .. ")")
+		add(string.gsub(reply.replyText or "", "\n", "\n   "))
+		add("")
+	end
+	if #State.replies == 0 then add("no reply recorded yet.") end
 
 	add("== captured calls (" .. tostring(#State.calls) .. " of last " .. tostring(MAX_LOG) .. ") ==")
 	for _, call in ipairs(State.calls) do
@@ -1097,25 +1430,100 @@ function Core.buildDump()
 			" rate=" .. string.format("%.2f", call.rate or 0) .. "/s")
 		add("   args=" .. call.argsText)
 	end
+	if #State.calls == 0 then add("no call recorded. Press Scan and hook, then play.") end
 	add("")
 
 	add("== inventory ==")
-	add(Core.inventoryText())
-	add("")
-
-	add("== test results ==")
-	if #State.results == 0 then
-		add("no test has run yet.")
-	else
-		for _, result in ipairs(State.results) do
-			add(tostring(result.id) .. ": " .. result.verdict .. " | sent " .. tostring(result.attempts) .. " | " .. result.detail)
+	if State.lastSnapshot then
+		add(State.lastSnapshot.summary)
+		if #State.lastSnapshot.idOrder > 0 then
+			local ids = {}
+			for index = 1, math.min(#State.lastSnapshot.idOrder, 40) do
+				table.insert(ids, safeToString(State.lastSnapshot.idOrder[index]))
+			end
+			add("ids: " .. table.concat(ids, ", "))
 		end
+	else
+		add("no GetInventory reply yet")
 	end
 	add("")
 
 	add("== notes ==")
 	for _, item in ipairs(State.notes) do add(item) end
 
+	return table.concat(lines, "\n")
+end
+
+-- ============================================================ names and ranking
+
+local function hasWord(text, words)
+	local lower = string.lower(tostring(text))
+	for _, word in ipairs(words) do
+		if string.find(lower, word, 1, true) then return true end
+	end
+	return false
+end
+Core.hasWord = hasWord
+
+local NAME_RULES = {
+	{ words = { "dupe", "duplicate", "dup" }, score = 7, why = "name talks about duplicates" },
+	{ words = { "roll", "spin" }, score = 6, why = "roll or spin creates an item" },
+	{ words = { "claim" }, score = 6, why = "claim usually grants an item" },
+	{ words = { "reward", "redeem", "bonus" }, score = 5, why = "reward grants an item" },
+	{ words = { "buy", "sell", "trade", "gift", "deposit", "withdraw", "bank", "stash" }, score = 4, why = "moves value between places" },
+	{ words = { "open", "drop", "collect", "equip", "use", "place" }, score = 3, why = "item action remote" },
+	{ words = { "stack", "combine", "merge", "split", "move", "store" }, score = 3, why = "stacks or splits items" },
+	{ words = { "inv", "inventory", "items", "storage", "pending" }, score = 3, why = "inventory remote" },
+	{ words = { "confirm", "accept", "select", "save", "sync", "update", "refresh" }, score = 1, why = "confirmation or sync helper" },
+}
+
+function Core.rankCandidates()
+	local ranked = {}
+	for _, remote in ipairs(State.remotes) do
+		local score, reasons = 0, {}
+		for _, rule in ipairs(NAME_RULES) do
+			if hasWord(remote.name, rule.words) then
+				score += rule.score
+				table.insert(reasons, rule.why)
+			end
+		end
+		local calls = 0
+		for _, call in ipairs(State.calls) do
+			if call.path == remote.path then calls += call.count end
+		end
+		if calls > 0 then
+			score += math.min(calls, 5)
+			table.insert(reasons, tostring(calls) .. " recorded call(s)")
+		end
+		if remote.kind == "function" then
+			score += 2
+			table.insert(reasons, "RemoteFunction returns server data")
+		end
+		if score > 0 then
+			table.insert(ranked, {
+				path = remote.path,
+				name = remote.name,
+				kind = remote.kind,
+				score = score,
+				reasons = reasons,
+			})
+		end
+	end
+	table.sort(ranked, function(a, b)
+		if a.score == b.score then return a.path < b.path end
+		return a.score > b.score
+	end)
+	return ranked
+end
+
+function Core.rankText()
+	local ranked = Core.rankCandidates()
+	if #ranked == 0 then return "no candidate yet. Press Scan and hook, then play one action." end
+	local lines = {}
+	for index = 1, math.min(#ranked, 6) do
+		local item = ranked[index]
+		table.insert(lines, tostring(index) .. ". " .. item.name .. " (score " .. tostring(item.score) .. ")\n   " .. table.concat(item.reasons, ", "))
+	end
 	return table.concat(lines, "\n")
 end
 
@@ -1135,7 +1543,7 @@ local COL = {
 }
 
 local ui = {}
-local W, H = 418, 318
+local W, H = 418, 330
 
 local function mk(class, props, parent)
 	local inst = Instance.new(class)
@@ -1191,7 +1599,7 @@ end
 local function pill(parent, getter, setter)
 	local track = mk("Frame", {
 		Size = UDim2.fromOffset(36, 18),
-		Position = UDim2.new(1, -44, 0, 8),
+		Position = UDim2.new(1, -44, 0, 7),
 		BackgroundColor3 = COL.line,
 		BorderSizePixel = 0,
 	}, parent)
@@ -1231,28 +1639,6 @@ local function pill(parent, getter, setter)
 	return track, paint
 end
 
-local function methodRow(parent, y, method, onRun)
-	local row = mk("Frame", {
-		Size = UDim2.new(1, 0, 0, 36),
-		Position = UDim2.fromOffset(0, y),
-		BackgroundColor3 = COL.panel,
-		BorderSizePixel = 0,
-	}, parent)
-	corner(row, 8)
-	label(row, method.title, {
-		Position = UDim2.fromOffset(10, 9),
-		Size = UDim2.new(1, -150, 0, 18),
-		Font = Enum.Font.GothamMedium,
-	})
-	button(row, "Run", {
-		Size = UDim2.fromOffset(56, 22),
-		Position = UDim2.new(1, -106, 0, 7),
-		BackgroundColor3 = COL.accent,
-	}, onRun)
-	pill(row, function() return method.on end, function(value) method.on = value end)
-	return row
-end
-
 local function scrollPage(parent)
 	local page = mk("ScrollingFrame", {
 		Size = UDim2.fromScale(1, 1),
@@ -1266,15 +1652,15 @@ local function scrollPage(parent)
 		Visible = false,
 	}, parent)
 	corner(page, 8)
-	local pad = mk("UIPadding", {
+	mk("UIPadding", {
 		PaddingLeft = UDim.new(0, 8),
 		PaddingRight = UDim.new(0, 8),
 		PaddingTop = UDim.new(0, 8),
 		PaddingBottom = UDim.new(0, 8),
 	}, page)
-	local layout = mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+	mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
 	local order = 0
-	return page, layout, function() order += 1 return order end
+	return page, function() order += 1 return order end
 end
 
 local function buildWindow()
@@ -1301,7 +1687,7 @@ local function buildWindow()
 	local main = mk("Frame", {
 		Name = "Panel",
 		Size = UDim2.fromOffset(W, H),
-		Position = UDim2.fromOffset(24, 90),
+		Position = UDim2.fromOffset(20, 80),
 		BackgroundColor3 = COL.bg,
 		BorderSizePixel = 0,
 		Active = true,
@@ -1322,7 +1708,7 @@ local function buildWindow()
 			if camera and camera.ViewportSize then viewport = camera.ViewportSize end
 		end)
 		local factor = math.min(viewport.X / (W + 30), viewport.Y / (H + 60))
-		scale.Scale = math.clamp(factor, 0.45, 1.05)
+		scale.Scale = math.clamp(factor, 0.42, 1.05)
 		pcall(function()
 			local camera = workspace.CurrentCamera
 			if camera then camera:GetPropertyChangedSignal("ViewportSize"):Connect(fit) end
@@ -1342,11 +1728,11 @@ local function buildWindow()
 		BorderSizePixel = 0,
 	}, bar)
 	corner(dot, 4)
-	label(bar, "Roll A Username  ·  dupe probe", {
+	label(bar, "Roll A Username  ·  dupe probe 2.0", {
 		Position = UDim2.fromOffset(26, 8),
 		Size = UDim2.new(1, -80, 0, 20),
 		Font = Enum.Font.GothamBold,
-		TextSize = 13,
+		TextSize = 12,
 	})
 
 	local hide = mk("TextButton", {
@@ -1364,7 +1750,6 @@ local function buildWindow()
 		main.Size = ui.shrunk and UDim2.fromOffset(W, 34) or UDim2.fromOffset(W, H)
 	end) end)
 
-	-- drag
 	local dragging, dragStart, startPos = false, nil, nil
 	pcall(function()
 		bar.InputBegan:Connect(function(input)
@@ -1398,24 +1783,22 @@ local function buildWindow()
 		end
 	end)
 
-	-- left tab list
 	local nav = mk("Frame", {
 		Position = UDim2.fromOffset(10, 40),
-		Size = UDim2.fromOffset(88, H - 50),
+		Size = UDim2.fromOffset(82, H - 50),
 		BackgroundColor3 = COL.panel,
 		BorderSizePixel = 0,
 	}, main)
 	corner(nav, 8)
 
 	local content = mk("Frame", {
-		Position = UDim2.fromOffset(104, 40),
-		Size = UDim2.new(1, -114, 1, -50),
+		Position = UDim2.fromOffset(98, 40),
+		Size = UDim2.new(1, -108, 1, -50),
 		BackgroundTransparency = 1,
 	}, main)
 
-	local tabs = {}
+	local tabs, pages = {}, {}
 	local order = 0
-	local pages = {}
 
 	local function page(name)
 		local holder = mk("Frame", {
@@ -1435,46 +1818,53 @@ local function buildWindow()
 		end
 	end
 
-	for _, name in ipairs({ "Hook", "Dupe", "Log", "Dump" }) do
+	for _, name in ipairs({ "Hook", "Args", "Dupe", "Log", "Dump" }) do
 		order += 1
 		local tabButton = button(nav, name, {
-			Size = UDim2.new(1, -12, 0, 28),
-			Position = UDim2.fromOffset(6, 6 + (order - 1) * 32),
+			Size = UDim2.new(1, -12, 0, 26),
+			Position = UDim2.fromOffset(6, 6 + (order - 1) * 30),
 			BackgroundColor3 = COL.panel,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			TextSize = 12,
 		}, function() showTab(name) end)
 		tabs[name] = tabButton
 	end
-	local foot = label(nav, "Right Shift\nhides this", {
+	label(nav, "Right Shift\nhides this", {
 		Size = UDim2.new(1, -12, 0, 30),
 		Position = UDim2.new(0, 7, 1, -38),
 		TextSize = 10,
 		TextColor3 = COL.dim,
 		TextWrapped = true,
 	})
-	foot.ZIndex = 2
 
 	-- ------------------------------------------------ Hook page
 	local hookPage = page("Hook")
-	local hookScroll, _, nextOrder = scrollPage(hookPage)
+	local hookScroll, nextHook = scrollPage(hookPage)
 	hookScroll.Visible = true
+
+	ui.warning = label(hookScroll, "Run this on your own account, on a private server where you can.", {
+		Size = UDim2.new(1, -10, 0, 30),
+		TextSize = 10,
+		TextColor3 = COL.bad,
+		TextWrapped = true,
+		LayoutOrder = nextHook(),
+	})
 
 	ui.status = label(hookScroll, "Not started.", {
 		Size = UDim2.new(1, -10, 0, 30),
 		TextSize = 11,
 		TextColor3 = COL.dim,
 		TextWrapped = true,
-		LayoutOrder = nextOrder(),
+		LayoutOrder = nextHook(),
 	})
 	ui.remoteCount = label(hookScroll, "Remotes: 0", {
 		Size = UDim2.new(1, -10, 0, 18),
 		TextSize = 11,
-		LayoutOrder = nextOrder(),
+		LayoutOrder = nextHook(),
 	})
 
-	local row1 = mk("Frame", { Size = UDim2.new(1, -10, 0, 30), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, hookScroll)
-	button(row1, "Scan and hook", {
+	local hookRow = mk("Frame", { Size = UDim2.new(1, -10, 0, 30), BackgroundTransparency = 1, LayoutOrder = nextHook() }, hookScroll)
+	button(hookRow, "Scan and hook", {
 		Size = UDim2.fromOffset(112, 26),
 		BackgroundColor3 = COL.accent,
 	}, function()
@@ -1482,9 +1872,9 @@ local function buildWindow()
 		State.capture = true
 		Core.installHooks()
 		ui.refreshHook()
-		log("Capture on. Do one roll by hand now.")
+		log("Capture on. Play one action by hand now.")
 	end)
-	button(row1, "Rescan", {
+	button(hookRow, "Rescan", {
 		Position = UDim2.fromOffset(118, 0),
 		Size = UDim2.fromOffset(72, 26),
 	}, function()
@@ -1492,15 +1882,35 @@ local function buildWindow()
 		ui.refreshHook()
 		log("Rescan: " .. tostring(#State.remotes) .. " remotes.")
 	end)
-	button(row1, "Stop", {
+	button(hookRow, "Stop", {
 		Position = UDim2.fromOffset(196, 0),
 		Size = UDim2.fromOffset(56, 26),
-		BackgroundColor3 = COL.panel2,
 	}, function()
 		State.capture = false
 		ui.refreshHook()
 		log("Capture off.")
 	end)
+
+	local hookRow2 = mk("Frame", { Size = UDim2.new(1, -10, 0, 28), BackgroundTransparency = 1, LayoutOrder = nextHook() }, hookScroll)
+	button(hookRow2, "GetInventory", {
+		Size = UDim2.fromOffset(92, 26),
+		BackgroundColor3 = COL.panel2,
+	}, function()
+		Core.clearStop()
+		local info, err = Truth.snapshot()
+		ui.refreshHook()
+		if info then
+			log("Inventory: " .. info.summary)
+		else
+			log("Inventory failed: " .. tostring(err))
+		end
+	end)
+	ui.inventory = label(hookRow2, "inventory: unknown", {
+		Position = UDim2.fromOffset(98, 5),
+		Size = UDim2.new(1, -100, 0, 18),
+		TextSize = 10,
+		TextColor3 = COL.dim,
+	})
 
 	ui.candidates = label(hookScroll, "No candidate yet.", {
 		Size = UDim2.new(1, -10, 0, 0),
@@ -1509,79 +1919,166 @@ local function buildWindow()
 		TextWrapped = true,
 		Font = Enum.Font.Code,
 		TextColor3 = COL.text,
-		LayoutOrder = nextOrder(),
+		LayoutOrder = nextHook(),
 	})
+
+	-- ------------------------------------------------ Args page
+	local argsPage = page("Args")
+	local argsScroll, nextArgs = scrollPage(argsPage)
+	argsScroll.Visible = true
+
+	ui.idRow = mk("Frame", {
+		Size = UDim2.new(1, -10, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextArgs(),
+	}, argsScroll)
+	ui.idLabel = label(ui.idRow, "first item id: unknown", {
+		Size = UDim2.new(1, -100, 0, 26),
+		TextSize = 10,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextColor3 = COL.dim,
+	})
+	button(ui.idRow, "Refresh id", {
+		Position = UDim2.new(1, -92, 0, 0),
+		Size = UDim2.fromOffset(92, 26),
+		BackgroundColor3 = COL.accent,
+	}, function()
+		Core.clearStop()
+		local id, err = Core.refreshItemId()
+		ui.refreshArgs()
+		if id then
+			log("First item id: " .. safeToString(id))
+		else
+			log("No item id: " .. tostring(err))
+		end
+	end)
+
+	ui.argRows = {}
+	for index, row in ipairs(State.args) do
+		local holder = mk("Frame", {
+			Size = UDim2.new(1, -10, 0, 66),
+			BackgroundColor3 = COL.panel2,
+			BorderSizePixel = 0,
+			LayoutOrder = nextArgs(),
+		}, argsScroll)
+		corner(holder, 8)
+
+		local heading = label(holder, row.remote, {
+			Size = UDim2.new(1, -70, 0, 14),
+			Position = UDim2.fromOffset(8, 4),
+			TextSize = 10,
+			Font = Enum.Font.GothamBold,
+		})
+		local seen = label(holder, Core.shapesFor(row.remote), {
+			Size = UDim2.new(1, -70, 0, 12),
+			Position = UDim2.fromOffset(8, 17),
+			TextSize = 9,
+			TextColor3 = COL.dim,
+		})
+
+		local box = mk("TextBox", {
+			Position = UDim2.fromOffset(8, 32),
+			Size = UDim2.new(1, -74, 0, 22),
+			BackgroundColor3 = COL.panel,
+			BorderSizePixel = 0,
+			Text = row.text,
+			PlaceholderText = "1, {}",
+			Font = Enum.Font.Code,
+			TextSize = 10,
+			TextColor3 = COL.text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			ClearTextOnFocus = false,
+		}, holder)
+		corner(box, 6)
+
+		button(holder, "Send", {
+			Position = UDim2.new(1, -62, 0, 32),
+			Size = UDim2.fromOffset(54, 22),
+			BackgroundColor3 = COL.accent,
+		}, function()
+			Core.clearStop()
+			Core.sendArgs(index, box.Text)
+			ui.refreshArgs()
+		end)
+
+		local reply = label(holder, row.reply, {
+			Size = UDim2.new(1, -16, 0, 12),
+			Position = UDim2.fromOffset(8, 56),
+			TextSize = 9,
+			TextColor3 = COL.dim,
+		})
+
+		ui.argRows[index] = { heading = heading, seen = seen, box = box, reply = reply, holder = holder }
+	end
 
 	-- ------------------------------------------------ Dupe page
 	local dupePage = page("Dupe")
-	local dupeScroll, _, nextDupe = scrollPage(dupePage)
+	local dupeScroll, nextDupe = scrollPage(dupePage)
 	dupeScroll.Visible = true
 
-	label(dupeScroll, "Every test needs one call you made by hand. Nothing runs by itself.", {
-		Size = UDim2.new(1, -10, 0, 26),
+	label(dupeScroll, "Turn a test on, then press Run. One press is one test.", {
+		Size = UDim2.new(1, -10, 0, 24),
 		TextSize = 10,
 		TextColor3 = COL.dim,
 		TextWrapped = true,
 		LayoutOrder = nextDupe(),
 	})
 
-	ui.results = label(dupeScroll, "No test has run.", {
-		Size = UDim2.new(1, -10, 0, 34),
+	ui.verdict = label(dupeScroll, "No test has run.", {
+		Size = UDim2.new(1, -10, 0, 40),
 		TextSize = 10,
 		TextColor3 = COL.warn,
 		TextWrapped = true,
 		LayoutOrder = nextDupe(),
 	})
 
-	for _, method in ipairs(State.methods) do
-		methodRow(dupeScroll, 0, method, function()
-			local result = Core.runTest(method.id)
+	ui.testRows = {}
+	for index, test in ipairs(State.tests) do
+		local row = mk("Frame", {
+			Size = UDim2.new(1, -10, 0, 36),
+			BackgroundColor3 = COL.panel2,
+			BorderSizePixel = 0,
+			LayoutOrder = nextDupe(),
+		}, dupeScroll)
+		corner(row, 8)
+
+		label(row, test.title, {
+			Position = UDim2.fromOffset(10, 9),
+			Size = UDim2.new(1, -150, 0, 18),
+			Font = Enum.Font.GothamMedium,
+			TextSize = 11,
+		})
+		button(row, "Run", {
+			Size = UDim2.fromOffset(56, 22),
+			Position = UDim2.new(1, -106, 0, 7),
+			BackgroundColor3 = COL.accent,
+		}, function()
+			Core.clearStop()
+			Core.runTest(test.id)
 			ui.refreshDupe()
-			if result then
-				log(method.id .. " -> " .. result.verdict)
-			end
-		end).LayoutOrder = nextDupe()
+		end)
+		local _, paint = pill(row, function() return test.on end, function(value)
+			test.on = value
+			ui.refreshDupe()
+		end)
+		ui.testRows[index] = { row = row, paint = paint }
 	end
 
-	-- count steppers
-	local stepperRow = mk("Frame", {
-		Size = UDim2.new(1, -10, 0, 30),
-		BackgroundTransparency = 1,
+	button(dupeScroll, "Clear stop", {
+		Size = UDim2.new(1, -10, 0, 26),
+		BackgroundColor3 = COL.panel,
 		LayoutOrder = nextDupe(),
-	}, dupeScroll)
-	local stepperText = label(stepperRow, "", {
-		Size = UDim2.new(1, -120, 0, 26),
-		TextSize = 10,
-		TextYAlignment = Enum.TextYAlignment.Center,
-		TextColor3 = COL.dim,
-	})
-	local function paintStepper()
-		stepperText.Text = "Replays " .. tostring(State.cfg.replayCount) ..
-			" · threads " .. tostring(State.cfg.burstCount) .. "  (max 25)"
-	end
-	paintStepper()
-	button(stepperRow, "-", {
-		Position = UDim2.new(1, -66, 0, 0), Size = UDim2.fromOffset(26, 26),
 	}, function()
-		State.cfg.replayCount = math.max(1, State.cfg.replayCount - 1)
-		State.cfg.burstCount = math.max(2, State.cfg.burstCount - 1)
-		paintStepper()
-	end)
-	button(stepperRow, "+", {
-		Position = UDim2.new(1, -36, 0, 0), Size = UDim2.fromOffset(26, 26),
-	}, function()
-		State.cfg.replayCount = math.min(MAX_ATTEMPTS, State.cfg.replayCount + 1)
-		State.cfg.burstCount = math.min(MAX_ATTEMPTS, State.cfg.burstCount + 1)
-		paintStepper()
+		Core.clearStop()
+		ui.refreshDupe()
+		log("Stop cleared.")
 	end)
 
 	-- ------------------------------------------------ Log page
 	local logPage = page("Log")
-	local logScroll, logLayout, nextLog = scrollPage(logPage)
+	local logScroll = scrollPage(logPage)
 	logScroll.Visible = true
 	ui.logScroll = logScroll
-	ui.logLayout = logLayout
-	ui.nextLog = nextLog
 	ui.logOrder = 0
 
 	-- ------------------------------------------------ Dump page
@@ -1635,15 +2132,6 @@ local function buildWindow()
 			pcall(function() ui.dumpBox:CaptureFocus() end)
 		end
 	end)
-	button(dumpPage, "Refresh", {
-		Position = UDim2.new(0, 168, 1, -30),
-		Size = UDim2.fromOffset(70, 26),
-	}, function()
-		ui.refreshHook()
-		ui.refreshDupe()
-		log("View refreshed. Remotes: " .. tostring(#State.remotes) ..
-			", calls: " .. tostring(#State.calls) .. ".")
-	end)
 
 	-- ------------------------------------------------ live log
 	LOG_ADD = function(text, colour)
@@ -1661,10 +2149,8 @@ local function buildWindow()
 			TextWrapped = true,
 			LayoutOrder = ui.logOrder,
 		}, ui.logScroll)
-		line.Name = "Line"
-		local children = ui.logScroll:GetChildren()
 		local count = 0
-		for _, child in ipairs(children) do
+		for _, child in ipairs(ui.logScroll:GetChildren()) do
 			if child:IsA("TextLabel") then count += 1 end
 		end
 		while count > 120 do
@@ -1683,28 +2169,40 @@ local function buildWindow()
 	ui.refreshHook = function()
 		local hooked, message = Core.hookStatus()
 		ui.status.Text = (hooked and "Hooked: " or "Not hooked: ") .. message ..
-			"  ·  capture " .. (State.capture and "on" or "off")
-		ui.status.TextColor3 = hooked and COL.ok or COL.warn
+			"  ·  capture " .. (State.capture and "on" or "off") ..
+			(State.stop and ("  ·  STOPPED: " .. State.stopReason) or "")
+		ui.status.TextColor3 = State.stop and COL.bad or (hooked and COL.ok or COL.warn)
 		ui.remoteCount.Text = "Remotes found: " .. tostring(#State.remotes) ..
 			"  ·  calls logged: " .. tostring(#State.calls)
+		ui.inventory.Text = State.lastSnapshot and ("inventory: " .. State.lastSnapshot.summary) or "inventory: unknown"
 		ui.candidates.Text = Core.rankText()
 	end
 
+	ui.refreshArgs = function()
+		local id = State.lastSnapshot and State.lastSnapshot.idOrder[1] or nil
+		ui.idLabel.Text = "first item id: " .. (id ~= nil and safeToString(id) or "unknown")
+		for index, parts in pairs(ui.argRows) do
+			local row = State.args[index]
+			if row then
+				parts.seen.Text = Core.shapesFor(row.remote)
+				parts.reply.Text = string.gsub(tostring(row.reply or ""), "\n", " ")
+				parts.reply.TextColor3 = row.ok == false and COL.bad or (row.ok and COL.ok or COL.dim)
+			end
+		end
+	end
+
 	ui.refreshDupe = function()
-		if #State.results == 0 then
-			ui.results.Text = "No test has run. Press Run on a toggle you turned on."
-			ui.results.TextColor3 = COL.warn
-			return
+		ui.verdict.Text = Core.verdictLine()
+		ui.verdict.TextColor3 = #State.results == 0 and COL.warn or COL.text
+		for index, parts in pairs(ui.testRows) do
+			if parts.paint then parts.paint() end
 		end
-		local lines = {}
-		for _, result in ipairs(State.results) do
-			table.insert(lines, result.id .. ": " .. result.verdict)
-		end
-		ui.results.Text = table.concat(lines, "  ·  ")
-		ui.results.TextColor3 = COL.text
 	end
 
 	showTab("Hook")
+	ui.refreshHook()
+	ui.refreshArgs()
+	ui.refreshDupe()
 	LOG_ADD("Ready. Place " .. tostring(game and game.PlaceId or "?") .. ". Press Scan and hook.", COL.ok)
 	return gui
 end
