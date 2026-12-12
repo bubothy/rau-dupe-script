@@ -1,11 +1,16 @@
 # Rau Dupe Script
 
 A dupe (item duplication) probe for **Roll A Username** (place id `92988546226876`).
-It runs on the client with the Delta Executor. It finds the game's remotes by
-itself, records the calls you make, ranks the remotes that could grant or copy
-items, and runs one test at a time when you press a button.
+It runs on the client with the Delta Executor.
 
-Nothing runs at start. Every toggle is off. No remote name is hardcoded.
+Version 2.0 is built around the real remote layout from the live dump:
+the remotes are under `ReplicatedStorage.Nameroll.Remotes`, `Roll` is a
+RemoteFunction, and `GetInventory` is the true item count.
+
+Nothing runs at start. Capture is off. Every toggle is off. Every test is
+started by a button press.
+
+**Run this on your own account, on a private server where you can.**
 
 ## Load
 
@@ -15,67 +20,69 @@ One line, for the Delta loader box:
 loadstring(game:HttpGet("https://raw.githubusercontent.com/bubothy/rau-dupe-script/main/main.lua"))()
 ```
 
-`load.lua` holds that same line if you prefer to host it somewhere else.
+`load.lua` holds that same line.
 
 ## How to use it
 
-1. Run the loader. The menu opens. It is dark, draggable, and it scales to the
-   screen size. Right Shift shows or hides it.
-2. Open the **Hook** tab and press **Scan and hook**. The scan finds every
-   RemoteEvent, UnreliableRemoteEvent and RemoteFunction under ReplicatedStorage,
-   ReplicatedFirst, workspace, the player, PlayerGui and the parents of the
-   PlayerGui scripts. Capture turns on.
-3. Do the action **once by hand**: roll a username, claim a reward, or open a
-   case. The call is recorded with its arguments.
-4. Look at the candidate list. It shows the ranked remotes and the reason for
-   each rank, for example "claim usually grants an item, 2 recorded call(s)".
-5. Open the **Dupe** tab. Turn on the method you want. Press **Run**.
-   The result is one of: **server rejected**, **count went up**, or
-   **cannot tell**.
-6. Open the **Dump** tab, press **Build dump**, then **Copy**. Send that text
-   back to the person who tuned the script.
+1. Run the loader. Right Shift shows or hides the menu.
+2. **Hook** tab: press **Scan and hook**. The script finds the remotes under
+   `Nameroll.Remotes` first, then scans the rest of the client as a fallback.
+   Press **GetInventory** to read the real item count.
+3. Play one action by hand: roll, claim, open. The call and the reply are
+   recorded.
+4. **Args** tab: press **Refresh id** to read your first item id. Each row has a
+   call you can edit, a **Send** button and the server's reply. This is where
+   you work out the right arguments for a remote.
+5. **Dupe** tab: turn one test on, then press its **Run** button. Read the
+   verdict line.
+6. **Dump** tab: press **Build dump**, then **Copy**. Send that text back.
 
-## The five test methods
+## The tests
 
-Each method is a separate toggle. Each one needs a call that you made by hand
-first, because it replays that recorded call.
+Every test takes a `GetInventory` snapshot before and after, and ends with one
+of: `dupe found`, `server rejected`, or `cannot tell`.
 
-| Method | What it does |
+| Test | What it does |
 | --- | --- |
-| Replay the call N times | Fires the recorded call N times with a small delay. The double roll or double claim test. |
-| Race: same call, many threads | Sends the same call with no delay from 2 to 4 `task.spawn` threads. The race condition test. |
-| Call, then confirmation twice | Fires the call, then fires the matching confirmation or placement remote twice. |
-| Invoke twice, compare replies | For a RemoteFunction: calls `InvokeServer` twice and compares the two replies. It flags the case where both replies are identical tables. |
-| Local ghost item, then sync | Clones an item into the client inventory table, fires the save or sync remote, then says plainly if the server accepted it or overwrote it. |
+| Roll flood | Calls `Roll` with slot 1, 2, 3 and 4 in turn. Reports which slots the server rejects, and whether the count grew by more than one item per roll. |
+| Round trip | `GetInventory`, first item id, `StorePending(id)`, `GetInventory`, `ItemAction("get")`, `GetInventory`. Reports the count at each step. A rise after the store and get pair is flagged loudly. |
+| InventoryAction fuzz | One send per verb: get, remove, add, move, store, unstash, withdraw, deposit, dupe, copy, split, merge, claim. Each with your first item id. One send per verb, no repeats. |
+| Sell edge cases | `Sell(id, 0)`, `Sell(id, -1)`, `Sell(id)` and `Sell(nil)`. Flags money that went up while the item is still owned. |
+| Double roll | Two `Roll` calls from two threads at the same moment, five rounds. Flags a round where both replies carry the same item id. |
+| Ghost | Display only. It changes this phone, not the server. It is kept so the dump shows what a client-only clone looks like. |
 
-Replays and thread sends are clamped to 25 per test. A test never repeats
-without you pressing Run again.
+Safety limits: a test stops at 25 sends, and it stops at the first sign of a
+kick or a `GetInventory` failure. Press **Clear stop** to try again.
 
-## Reading the results
+## Reading the dump
 
-- **server rejected** - the server overwrote or removed what the client added.
-- **count went up** - the client inventory count got bigger after the test.
-- **cannot tell** - the script found no client inventory, or the reply does not
-  show what the server stored. The dump says why.
+The dump starts with one line, so you do not have to read the log:
 
-The dump also lists every remote, every ranked candidate with its reason, every
-captured call with its arguments, the inventory table if one was found, and the
-result of each test.
+```
+VERDICT: ROLL flood: server rejected | ROUND TRIP: cannot tell | INVENTORYACTION: server rejected | DOUBLE ROLL: cannot tell
+```
+
+Then it lists the remotes, the argument shapes that were seen, the full result
+of each test with its steps, the last 20 server replies (up to 200 lines each),
+the captured calls, the inventory summary and the notes.
 
 ## Notes and limits
 
-- The script is one file and uses no UI library. One ScreenGui, one panel.
-- Every remote call and every hook is inside a `pcall`. A failed test reports a
-  result, it does not break the game.
-- The client cannot see the server's real inventory. So a test result is what
-  the client can see, not proof of a working dupe.
-- If the executor blocks `hookmetamethod`, the Hook tab says so. Some features
-  then stay empty.
+- The client cannot see the server's saved data. A count comes from
+  `GetInventory`, so it is the server's own answer.
+- Every remote call and every hook is inside a `pcall`. A failed call becomes a
+  result, not a script error.
+- If the executor blocks `hookmetamethod`, the Hook tab says so.
+- `ReplicatedStorage.Nameroll.Inventory` holds constants only. The script does
+  not try to read items from it.
 
 ## Tested and not tested
 
-Tested with a headless Luau run that stubs `game`, the remotes, the hooks and
-`setclipboard`: remote scan, namecall hook, wrapper hook, call log with dedupe,
-the 300-call cap, candidate ranking, all five test methods, the dump builder,
-and the menu build. Not tested in the real game: the remote names, the server
-answers and the real inventory.
+Tested with a headless Luau run that stubs `game`, the real remote names, the
+hooks and `setclipboard`: remote resolve, argument parsing, the deep count and
+reply analysis, all six tests in both pass and fail modes, the stop on a
+`GetInventory` failure, the Args send buttons, the verdict line, the dump
+builder, and the menu build. 75 core checks and 29 menu checks pass.
+
+Not tested in the real game: the server's real answers, the real item shape, and
+how the menu looks on a phone.
